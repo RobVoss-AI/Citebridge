@@ -62,7 +62,7 @@ a { color: var(--blue); }
   width: 100%; flex-wrap: wrap; margin-bottom: .6rem; }
 [class*="st-key-nav"] [data-testid="stButtonGroup"] button {
   background: transparent !important; border: none !important; border-radius: 0 !important;
-  color: var(--gold-muted) !important; font-weight: 600 !important; font-size: 14px !important;
+  color: var(--gold-dark) !important; font-weight: 600 !important; font-size: 14px !important;
   padding: 0.35rem 0 0.6rem !important; margin-bottom: -1px; border-bottom: 2px solid transparent !important;
   box-shadow: none !important; }
 [class*="st-key-nav"] [data-testid="stButtonGroup"] button:hover { color: var(--navy) !important; }
@@ -94,7 +94,7 @@ a { color: var(--blue); }
 
 /* ── CiteBridge pieces ── */
 .cb-tag { font-size: 11.5px; font-weight: 600; letter-spacing: .09em; text-transform: uppercase;
-  color: var(--gold-muted); margin: 0 0 .35rem; }
+  color: var(--gold-dark); margin: 0 0 .35rem; }
 .cb-lede { font-size: 16.5px; line-height: 1.65; color: var(--text); max-width: 56ch; margin: .4rem 0 1.4rem; }
 .cb-muted { color: var(--muted); font-size: 13.5px; }
 .cb-mono { font-family: var(--mono); font-size: 12.5px; color: var(--blue); background: var(--mono-bg);
@@ -103,7 +103,7 @@ a { color: var(--blue); }
 .cb-brand { display:flex; align-items:baseline; gap:.6rem; margin-top: 10px; }
 .cb-brand .word { font-family: var(--serif); font-size: 30px; color: var(--navy); line-height: 1; }
 .cb-brand .word b { color: var(--gold-muted); font-weight: 400; }
-.cb-brand .sub { font-size: 13px; color: var(--gold-muted); font-weight: 600; }
+.cb-brand .sub { font-size: 13px; color: var(--gold-dark); font-weight: 600; }
 .cb-who { text-align: right; font-size: 13px; color: var(--muted); margin-top: 14px; }
 .cb-who b { color: var(--navy); font-weight: 600; }
 
@@ -128,7 +128,7 @@ a { color: var(--blue); }
 .cb-step { padding:.95rem 1.1rem; display:flex; gap:.75rem; align-items:flex-start; }
 .cb-step + .cb-step { border-left:1px solid var(--border); }
 .cb-step .n { flex:none; width:26px; height:26px; border-radius:50%; display:grid; place-items:center;
-  font-family:var(--mono); font-size:12px; font-weight:500; border:1px solid var(--border-heavy); color:var(--gold-muted); }
+  font-family:var(--mono); font-size:12px; font-weight:500; border:1px solid var(--border-heavy); color:var(--gold-dark); }
 .cb-step.done .n { background:var(--navy); border-color:var(--navy); color:var(--cream); }
 .cb-step.warn .n { background:var(--wait-bg); border-color:var(--gold); color:var(--gold-dark); }
 .cb-step .t { font-weight:700; color:var(--navy); font-size:14px; }
@@ -181,7 +181,7 @@ h1.cb-hero-title { font-family: var(--serif); color: var(--navy); font-size: cla
   border-top: 1px solid var(--border-heavy); }
 .cb-flow div { padding: 1.1rem 1.4rem 0 0; }
 .cb-flow div + div { padding-left: 1.4rem; border-left: 1px solid var(--border); }
-.cb-flow .num { font-family: var(--mono); color: var(--gold-muted); font-size: 12px; }
+.cb-flow .num { font-family: var(--mono); color: var(--gold-dark); font-size: 12px; }
 .cb-flow .h { font-family: var(--serif); color: var(--navy); font-size: 19px; margin: .15rem 0 .25rem; }
 .cb-flow p { font-size: 13.5px !important; color: var(--muted); line-height: 1.55 !important; margin: 0; }
 @media (max-width: 760px) { .cb-flow { grid-template-columns: 1fr; }
@@ -189,7 +189,7 @@ h1.cb-hero-title { font-family: var(--serif); color: var(--navy); font-size: cla
 .cb-fine { font-size: 12.5px; color: var(--muted); margin-top: .6rem; }
 .cb-foot { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border-heavy);
   font-size: 12.5px; color: var(--muted); display:flex; flex-wrap:wrap; gap: .4rem 1.2rem; }
-.cb-foot a { color: var(--gold-muted); text-decoration: none; font-weight: 600; }
+.cb-foot a { color: var(--gold-dark); text-decoration: none; font-weight: 600; }
 .cb-foot a:hover { color: var(--navy); }
 </style>
 """
