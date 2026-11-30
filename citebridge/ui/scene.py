@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import streamlit.components.v1 as components
+import streamlit as st
 
 _SCENE = Path(__file__).resolve().parents[2] / "static" / "bridge.js"
 
@@ -43,4 +43,8 @@ def bridge(variant: str = "hero", height: int = 480, radius: int = 14) -> None:
     html = (_TEMPLATE.replace("__BG__", _BACKGROUNDS[variant])
             .replace("__RADIUS__", str(radius if variant == "hero" else 0))
             .replace("__VARIANT__", variant).replace("__VERSION__", version))
-    components.html(html, height=height)
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:   # Streamlit releases before st.iframe existed
+        import streamlit.components.v1 as components
+        components.html(html, height=height)
