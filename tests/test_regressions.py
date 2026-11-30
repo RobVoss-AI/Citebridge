@@ -252,3 +252,24 @@ def test_sign_in_without_notebook_permission_is_explained(tmp_path, monkeypatch,
     with pytest.raises(auth.AuthError, match="tick the box"):
         auth.sign_in(store=store, open_browser=False)
     assert store.accounts() == []                # nothing half-working saved
+
+
+# live preview ─ old http:// links are upgraded instead of silently becoming cards
+def test_http_links_are_sent_as_https(fake_api, fake_zot, state):
+    from citebridge.state import URL
+    fake_zot.add("C1", make_item("N1", "Coal", "Rosenthal", item_type="newspaperArticle",
+                                 url="http://www.nytimes.com/2008/04/23/world/europe/23coal.html"))
+    e = eng(fake_api, fake_zot, state, include_bibliography=False, include_annotations=False)
+    plan, _ = sync(e)
+    assert [(a.source_kind, a.url) for a in plan.actions] == [
+        (URL, "https://www.nytimes.com/2008/04/23/world/europe/23coal.html")]
+    assert sync(e)[0].is_noop                     # stable on the next sync
+
+
+def test_http_link_that_fails_as_https_falls_back_to_a_card(fake_zot, state):
+    api = FakeNotebookAPI(fail_urls={"https://old.example/page": 9})
+    fake_zot.add("C1", make_item("W1", "Old", "Lee", item_type="webpage", url="http://old.example/page"))
+    e = eng(api, fake_zot, state, include_bibliography=False, include_annotations=False)
+    sync(e)
+    assert sync(e)[0].is_noop
+    assert sum(live_counts(api).values()) == 2     # failed link + its card, no churn

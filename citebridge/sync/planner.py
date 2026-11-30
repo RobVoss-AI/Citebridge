@@ -140,6 +140,11 @@ def desired_source(m: ItemMaterial, cite_without_pdf: bool) -> Optional[Action]:
     if not cite_without_pdf:
         return None
     url = (item.url or "").strip()
+    if url.lower().startswith("http://"):
+        # The API takes https only. Older Zotero items saved http:// links that almost
+        # every site now serves over https; if one doesn't, Google reports it unreachable
+        # and the executor falls back to a citation card.
+        url = "https://" + url[len("http://"):]
     if url.lower().startswith("https://") and (item.item_type in WEB_NATIVE_TYPES
                                                or "youtube.com/" in url or "youtu.be/" in url):
         return Action(URL, 0, name, "new", f"url:{url}", item.key, item.version, url=url)

@@ -8,6 +8,8 @@ font = "sans serif"
 
 [server]
 headless = false
+# Only this computer can open CiteBridge; it holds your Google sign-in.
+address = "localhost"
 
 [browser]
 gatherUsageStats = false
