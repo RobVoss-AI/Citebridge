@@ -58,7 +58,6 @@ def main() -> int:
     accounts = auth.signed_in_accounts()
     account = args.account or (accounts[0] if accounts else None)
     if not account:
-        print("Opening your browser to sign in to Google…")
         account = auth.sign_in()
     print(f"✓ Signed in as {account}")
 

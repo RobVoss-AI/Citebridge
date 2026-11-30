@@ -221,3 +221,34 @@ def test_wait_for_survives_a_deleted_source():
         return httpx.Response(200, json={"name": "notebooks/n/sources/ok", "state": "ACTIVE"})
     done = _client(h).wait_for(["notebooks/n/sources/gone", "notebooks/n/sources/ok"])
     assert list(done) == ["notebooks/n/sources/ok"]
+
+
+# live smoke test ─ a user who unticks the Notebook permission gets a clear message
+@pytest.mark.parametrize("granted", [["openid", "https://www.googleapis.com/auth/userinfo.email"],
+                                     "openid https://www.googleapis.com/auth/userinfo.email"])
+def test_sign_in_without_notebook_permission_is_explained(tmp_path, monkeypatch, granted):
+    import google_auth_oauthlib.flow as gflow
+    from citebridge.notebook import auth
+
+    class Creds:
+        id_token = None
+        scopes = auth.SCOPES                     # what was *requested*, not granted
+        granted_scopes = granted
+
+        def to_json(self):
+            return "{}"
+
+    class Flow:
+        @classmethod
+        def from_client_config(cls, cfg, scopes):
+            return cls()
+
+        def run_local_server(self, **kw):
+            return Creds()
+
+    monkeypatch.setattr(gflow, "InstalledAppFlow", Flow)
+    monkeypatch.setattr(auth, "load_client_config", lambda: {})
+    store = auth.FileTokenStore(tmp_path)
+    with pytest.raises(auth.AuthError, match="tick the box"):
+        auth.sign_in(store=store, open_browser=False)
+    assert store.accounts() == []                # nothing half-working saved

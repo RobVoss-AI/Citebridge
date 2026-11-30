@@ -146,16 +146,26 @@ def sign_in(store: Optional[TokenStore] = None, open_browser: bool = True) -> st
     from google_auth_oauthlib.flow import InstalledAppFlow
 
     store = store or FileTokenStore()
+    # Google lets users untick individual permissions. Without this, oauthlib raises a
+    # bare "Scope has changed" Warning before we can explain what went wrong.
+    os.environ.setdefault("OAUTHLIB_RELAX_TOKEN_SCOPE", "1")
     flow = InstalledAppFlow.from_client_config(load_client_config(), SCOPES)
     creds = flow.run_local_server(
         port=0, open_browser=open_browser, prompt="consent",
         authorization_prompt_message="Opening your browser to sign in to Google…",
         success_message="Signed in. You can close this tab and return to CiteBridge.")
     account = _account_from_id_token(getattr(creds, "id_token", None)) or "default"
-    granted = getattr(creds, "granted_scopes", None) or creds.scopes or []
+    granted = getattr(creds, "granted_scopes", None)
+    if granted is None:
+        granted = creds.scopes or []
+    if isinstance(granted, str):
+        granted = granted.split()
     if NOTEBOOK_SCOPE not in granted:
-        raise AuthError("Gemini Notebook access wasn't granted. Please sign in again and "
-                        "allow CiteBridge to manage your notebooks.")
+        raise AuthError("Google didn't give CiteBridge access to your notebooks. Sign in "
+                        "again and, on Google's permission screen, tick the box to let "
+                        "CiteBridge see and manage your Gemini Notebook notebooks. "
+                        "(Publishers: also check the Notebook API is enabled in your "
+                        "Google Cloud project.)")
     store.save(account, creds.to_json())
     logger.info(f"Signed in as {account}")
     return account
