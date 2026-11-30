@@ -1,0 +1,20 @@
+[theme]
+base = "light"
+primaryColor = "#1a3a5c"
+backgroundColor = "#f8f5ed"
+secondaryBackgroundColor = "#f0ead6"
+textColor = "#3d3d3a"
+font = "sans serif"
+
+[server]
+headless = false
+# Only this computer can open CiteBridge; it holds your Google sign-in.
+address = "localhost"
+# Serves static/ (the three.js scene) locally, so no code is loaded from the internet.
+enableStaticServing = true
+
+[client]
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
