@@ -85,7 +85,9 @@ def import_new_sources(notebook_name: str, notebook_title: str, writer: Notebook
     if not coll_key:
         rep.errors.append("Couldn't create the Zotero collection.")
         return rep
-    for src in writer.list_sources(notebook_name):
+    sources = writer.list_sources(notebook_name)
+    state.set_live_count(notebook_name, len(sources))
+    for src in sources:
         if src.name in ours or src.display_name in our_names or src.state != SourceState.ACTIVE:
             continue   # CiteBridge put it there (or a copy of it), or it isn't usable
         if state.source_imported(src.name):

@@ -59,12 +59,16 @@ class SyncReport:
 
 class SyncEngine:
     def __init__(self, cfg: AppConfig, writer: NotebookWriter, zot: ZoteroLibrary,
-                 state: SyncState, progress: Optional[Callable[[str], None]] = None):
+                 state: SyncState, progress: Optional[Callable[[str], None]] = None,
+                 on_source: Optional[Callable[[str, str], None]] = None):
         self.cfg = cfg
         self.writer = writer
         self.zot = zot
         self.state = state
         self.emit = progress or (lambda msg: None)
+        # Per-source progress for the UI: (display name, status) where status is one of
+        # sending, processing, ready, failed, card, skipped, error.
+        self.on_source = on_source or (lambda name, status: None)
 
     # ── gather ──
 
@@ -80,11 +84,23 @@ class SyncEngine:
 
     def live_sources(self, collection_key: str) -> Optional[Dict[str, List[Source]]]:
         try:
-            return {nb.notebook_name: self.writer.list_sources(nb.notebook_name)
+            live = {nb.notebook_name: self.writer.list_sources(nb.notebook_name)
                     for nb in self.state.notebooks_for(collection_key)}
         except Exception as e:
             logger.warning(f"Couldn't list live sources ({e}); planning from local state only")
             return None
+        for name, sources in live.items():
+            self.state.set_live_count(name, len(sources))
+        return live
+
+    def refresh_counts(self, notebook_names: Optional[List[str]] = None) -> None:
+        """Record how many sources each notebook really holds (incl. ones the user added)."""
+        names = notebook_names or [nb.notebook_name for nb in self.state.all_notebooks()]
+        for name in names:
+            try:
+                self.state.set_live_count(name, len(self.writer.list_sources(name)))
+            except Exception as e:
+                logger.warning(f"Couldn't count sources in {name}: {e}")
 
     # ── plan ──
 
@@ -157,14 +173,18 @@ class SyncEngine:
             if self._already_sent(plan.collection_key, nb, a):
                 continue
             self.emit(f"[{i}/{len(ordered)}] {a.display_name}")
+            self.on_source(a.display_name, "sending")
             try:
                 src = self._send(a, nb, download_dir)
             except Exception as e:
                 rep.errors.append(f"{a.display_name}: {e}")
+                self.on_source(a.display_name, "error")
                 continue
             if src is None:
                 rep.skipped.append(f"{a.display_name}: PDF file not available locally or via Zotero")
+                self.on_source(a.display_name, "skipped")
                 continue
+            self.on_source(a.display_name, "processing")
             self._record(plan.collection_key, nb, a, src)
             sent[src.name] = a
             rep.sent += 1
@@ -187,16 +207,22 @@ class SyncEngine:
                 self.state.update_source_state(name, src.state.value, src.error_code, src.error_message)
                 if src.state == SourceState.ACTIVE:
                     rep.active += 1
+                    self.on_source(a.display_name, "ready")
                 elif a.source_kind == URL and src.error_code in planner.URL_FAILURES_THAT_FALL_BACK:
                     if self._fallback_to_card(plan, a, src, nb_for_part[a.part]):
                         rep.fallbacks += 1
+                        self.on_source(a.display_name, "card")
+                    else:
+                        self.on_source(a.display_name, "failed")
                 else:
                     rep.failed.append(f"{a.display_name}: {explain_failure(src.error_code, src.error_message)}")
+                    self.on_source(a.display_name, "failed")
         else:
             rep.still_processing = len(sent)
 
         for nb in nb_for_part.values():
             self.state.touch_notebook(nb)
+        self.refresh_counts(list(nb_for_part.values()))
         self.state.log("sync", "success" if rep.ok else "partial", rep.summary())
         self.emit(rep.summary())
         return rep

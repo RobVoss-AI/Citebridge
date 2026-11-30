@@ -7,7 +7,9 @@ Run with:  streamlit run app.py
 from __future__ import annotations
 
 import logging
+import re
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 import streamlit as st
@@ -17,29 +19,32 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # however the app is l
 from citebridge import __version__  # noqa: E402
 from citebridge.config import TIER_LIMITS, AppConfig, citebridge_home  # noqa: E402
 from citebridge.notebook import auth  # noqa: E402
+from citebridge.notebook.base import explain_failure  # noqa: E402
 from citebridge.notebook.experimental import ExperimentalReader  # noqa: E402
 from citebridge.notebook.official import ApiError, OfficialNotebookClient  # noqa: E402
 from citebridge.state import SyncState  # noqa: E402
 from citebridge.sync import reverse  # noqa: E402
 from citebridge.sync.executor import SyncEngine  # noqa: E402
+from citebridge.ui import components as ui  # noqa: E402
+from citebridge.ui import scene  # noqa: E402
+from citebridge.ui.theme import CSS  # noqa: E402
 from citebridge.zotero.client import ZoteroLibrary, ZoteroUnavailable, detect_storage_path  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 
-st.set_page_config(page_title="CiteBridge", page_icon="📚", layout="wide")
-st.markdown("""
-<style>
-@import url('https://fonts.googleapis.com/css2?family=DM+Serif+Display&display=swap');
-h1, h2, h3 { font-family: 'DM Serif Display', serif !important; font-weight: 400 !important; }
-.cb-title { font-family: 'DM Serif Display', serif; font-size: 2.4rem; margin: 0; color: #1a1a2e; }
-.cb-title span { color: #c0392b; }
-.cb-sub { color: #8a8578; margin-top: -4px; }
-</style>""", unsafe_allow_html=True)
+HERE = Path(__file__).resolve().parent
+st.set_page_config(page_title="CiteBridge — Zotero ↔ Gemini Notebook",
+                   page_icon=str(HERE / "static" / "favicon.png"), layout="wide")
+st.markdown(CSS, unsafe_allow_html=True)
 
 ss = st.session_state
 if "cfg" not in ss:
     ss.cfg = AppConfig.load()
 cfg: AppConfig = ss.cfg
+ss.setdefault("plans", {})          # scope → [CollectionPlan]
+ss.setdefault("results", {})        # scope → [send result dicts]
+ss.setdefault("notices", {})        # collection key → [(kind, text)]
+ss.setdefault("picked", set(cfg.sync.enabled_collections))
 
 
 def save():
@@ -50,19 +55,25 @@ def friendly(e: Exception) -> str:
     return str(e) if isinstance(e, (ApiError, auth.AuthError, ZoteroUnavailable)) else f"{type(e).__name__}: {e}"
 
 
+def md(text: str) -> str:
+    """Escape Zotero names for Streamlit markdown labels."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|$~<>:])", r"\\\1", text or "")
+
+
 # ── objects for the current account ──
 
 account = cfg.google.account if cfg.google.account in auth.signed_in_accounts() else ""
 state = SyncState(account=account)
 zot = ZoteroLibrary(cfg.zotero)
+CAP = cfg.sync.sources_per_notebook
 
 
 def writer() -> OfficialNotebookClient:
     return OfficialNotebookClient(auth.token_provider(account), quota_project=cfg.google.quota_project)
 
 
-def engine(progress=None) -> SyncEngine:
-    return SyncEngine(cfg, writer(), zot, state, progress)
+def engine(progress=None, on_source=None) -> SyncEngine:
+    return SyncEngine(cfg, writer(), zot, state, progress, on_source)
 
 
 def reader():
@@ -72,109 +83,465 @@ def reader():
     return ExperimentalReader(cfg.experimental.storage_path) if ok else None
 
 
-# ══════════════════ SIDEBAR ══════════════════
+@st.cache_data(ttl=120, show_spinner=False)
+def load_collections(_signature: tuple):
+    """Collections + how they were read. Cached briefly: reading them from zotero.org
+    takes a second or two, and every click reruns the page."""
+    lib = ZoteroLibrary(cfg.zotero)
+    cols = lib.collections()
+    return cols, lib.read_mode
 
-with st.sidebar:
-    st.markdown("### Google account")
-    if not auth.has_client_config():
-        st.warning("CiteBridge's Google sign-in file is missing. Put `oauth_client.json` in "
-                   f"`{citebridge_home()}` (it comes with your CiteBridge download).")
-    else:
-        accounts = auth.signed_in_accounts()
-        if accounts:
-            choice = st.selectbox("Signed in as", accounts,
-                                  index=accounts.index(account) if account in accounts else 0)
-            if choice != cfg.google.account:
-                cfg.google.account = choice
-                save()
-                st.rerun()
-        c1, c2 = st.columns(2)
-        if c1.button("Sign in with Google", use_container_width=True,
-                     type="primary" if not accounts else "secondary"):
-            with st.spinner("Finish signing in in the browser tab that just opened…"):
-                try:
-                    cfg.google.account = auth.sign_in()
-                    save()
-                    st.rerun()
-                except Exception as e:
-                    st.error(friendly(e))
-        if accounts and c2.button("Sign out", use_container_width=True):
-            auth.sign_out(account)
-            cfg.google.account = ""
+
+def collections_or_error():
+    sig = (cfg.zotero.use_local_api, cfg.zotero.library_id, cfg.zotero.library_type,
+           bool(cfg.zotero.api_key), ss.get("zotero_refresh", 0))
+    try:
+        return (*load_collections(sig), None)
+    except Exception as e:
+        return [], "", friendly(e)
+
+
+def do_sign_in():
+    with st.spinner("Finish signing in in the browser tab that just opened…"):
+        try:
+            cfg.google.account = auth.sign_in()
             save()
             st.rerun()
-        st.caption("Use a personal Google account — work/school accounts aren't supported by "
-                   "Gemini Notebook's API yet.")
+        except Exception as e:
+            st.error(friendly(e))
 
-    with st.expander("Zotero", expanded=not cfg.is_zotero_readable()):
-        cfg.zotero.use_local_api = st.checkbox(
+
+# ══════════════════ SPLASH (not signed in) ══════════════════
+
+def splash():
+    left, right = st.columns([1.1, 1], gap="large", vertical_alignment="center")
+    with left:
+        st.markdown(
+            '<p class="cb-tag">VossAI Labs · free &amp; open source</p>'
+            '<h1 class="cb-hero-title">Your Zotero library, <em>in conversation</em> with Gemini Notebook.</h1>'
+            '<p class="cb-lede">CiteBridge sends a Zotero collection to Gemini Notebook with every '
+            'source named by author and year, so its answers cite the way you do. Then it brings '
+            'new sources back into Zotero. It runs on your computer: your research never passes '
+            'through anyone else\'s server.</p>', unsafe_allow_html=True)
+        if not auth.has_client_config():
+            st.warning("CiteBridge's Google sign-in file is missing. Put `oauth_client.json` in "
+                       f"`{citebridge_home()}` — it comes with your CiteBridge download.")
+        else:
+            if st.button("Sign in with Google", key="gold_signin"):
+                do_sign_in()
+            st.markdown('<p class="cb-fine">Use a personal Google account, such as @gmail.com. '
+                        'Google\'s Notebook API doesn\'t support work or school accounts yet.</p>',
+                        unsafe_allow_html=True)
+    with right:
+        scene.bridge("hero", height=420)
+    st.markdown(
+        '<div class="cb-flow">'
+        '<div><span class="num">01</span><div class="h">Pick a collection</div>'
+        '<p>Choose from your Zotero folders, sub-collections included.</p></div>'
+        '<div><span class="num">02</span><div class="h">Send it</div>'
+        '<p>PDFs, web pages and citation cards arrive named “Author (Year) — Title”, '
+        'with a bibliography alongside.</p></div>'
+        '<div><span class="num">03</span><div class="h">Bring it back</div>'
+        '<p>Sources you find in Gemini Notebook become Zotero items, ready to cite.</p></div>'
+        '</div>' + ui.footer(__version__), unsafe_allow_html=True)
+    st.stop()
+
+
+if not account:
+    splash()
+
+
+# ══════════════════ HEADER & NAV ══════════════════
+
+overview = state.notebook_overview()
+by_collection: "OrderedDict[str, list]" = OrderedDict()
+for row in overview:
+    by_collection.setdefault(row["collection_key"], []).append(row)
+
+h_emblem, h_brand, h_who = st.columns([0.17, 0.5, 0.33], vertical_alignment="center")
+with h_emblem:
+    scene.bridge("emblem", height=78)
+with h_brand:
+    st.markdown('<div class="cb-brand"><span class="word">Cite<b>Bridge</b></span>'
+                '<span class="sub">Zotero ↔ Gemini Notebook</span></div>', unsafe_allow_html=True)
+with h_who:
+    st.markdown(f'<div class="cb-who">Signed in as <b>{ui.esc(account)}</b></div>',
+                unsafe_allow_html=True)
+
+VIEWS = ["Your notebooks", "Add a collection", "Settings", "History"]
+if "goto" in ss:
+    ss.nav = ss.pop("goto")
+ss.setdefault("nav", VIEWS[0] if by_collection else VIEWS[1])
+picked_view = st.segmented_control("Navigate", VIEWS, key="nav", label_visibility="collapsed")
+view = picked_view or ss.get("last_view", VIEWS[0])     # clicking the active item deselects it
+ss.last_view = view
+
+collections, read_mode, zot_error = collections_or_error()
+paths = ui.collection_paths(collections)
+names = {c.key: c.name for c in collections}
+
+# setup strip — shown until every step is done
+g_step = ("done", "Google", f"Signed in as {ui.esc(account)}")
+if zot_error:
+    z_step = ("todo", "Zotero", ui.esc(zot_error))
+elif read_mode == "web":
+    z_step = ("warn", "Zotero", "Reading from zotero.org. For speed and PDFs stored on this "
+              "computer, turn on <b>Zotero → Settings → Advanced → Allow other applications on "
+              "this computer to communicate with Zotero</b>.")
+else:
+    z_step = ("done", "Zotero", "Reading from Zotero desktop on this computer.")
+n_step = (("done", "First notebook", f"{len(overview)} notebook(s) in Gemini Notebook.")
+          if overview else ("todo", "First notebook", "Pick a collection under “Add a collection”."))
+if any(s[0] != "done" for s in (g_step, z_step, n_step)):
+    st.markdown(ui.steps([g_step, z_step, n_step]), unsafe_allow_html=True)
+
+
+# ══════════════════ PREVIEW + SEND (shared) ══════════════════
+
+def show_results(scope: str):
+    for r in ss.results.pop(scope, None) or []:
+        (st.success if r["ok"] else st.warning)(r["summary"] or f"{r['name']}: not sent")
+        for f in r["problems"]:
+            st.error(f)
+        for url in r["links"]:
+            st.link_button("Open in Gemini Notebook ↗", url)
+
+
+def render_plans(scope: str):
+    if ss.get("plans_account") != account:      # plans belong to the account that made them
+        ss.plans = {}
+    plans = ss.plans.get(scope) or []
+    if not plans:
+        return
+    with st.container(key=f"panel_plan_{scope}"):
+        for p in plans:
+            st.markdown(ui.plan_html(p, paths, open_first=len(plans) == 1), unsafe_allow_html=True)
+            for w in p.warnings:
+                st.warning(w)
+        if all(p.is_noop for p in plans):
+            st.success("Everything here is already up to date in Gemini Notebook.")
+            if st.button("Close", key=f"close_{scope}", type="tertiary"):
+                ss.plans.pop(scope, None)
+                st.rerun()
+            return
+        row = st.container(horizontal=True, gap="small", vertical_alignment="center")
+        send = row.button("Send to Gemini Notebook", key=f"send_{scope}", type="primary")
+        if row.button("Cancel", key=f"cancel_{scope}", type="tertiary"):
+            ss.plans.pop(scope, None)
+            st.rerun()
+        if send:
+            ss.plans.pop(scope, None)   # consume first: an interrupted run must not be re-sent stale
+            rows = OrderedDict((a.display_name, "queued") for p in plans for a in
+                               sorted(p.actions, key=lambda a: a.zotero_key is None))
+            live = st.empty()
+            live.markdown(ui.progress_html(list(rows.items())), unsafe_allow_html=True)
+
+            def on_source(name, status):
+                rows[name] = status
+                live.markdown(ui.progress_html(list(rows.items())), unsafe_allow_html=True)
+
+            results = []
+            eng = engine(on_source=on_source)
+            for p in plans:
+                try:
+                    rep = eng.execute(p)
+                    results.append({"name": p.collection_name, "ok": rep.ok, "summary": rep.summary(),
+                                    "problems": list(rep.failed + rep.errors), "links": list(rep.notebooks)})
+                except Exception as e:
+                    results.append({"name": p.collection_name, "ok": False, "summary": "",
+                                    "problems": [friendly(e)], "links": []})
+            try:
+                eng.refresh_pending()   # e.g. citation cards added as fallbacks
+            except Exception as e:
+                logging.warning(f"Status refresh after send failed: {e}")
+            ss.results[scope] = results
+            st.rerun()
+
+
+def plan_collections(scope: str, keys):
+    ss.plans_account = account
+    plans = []
+    with st.spinner("Comparing Zotero with Gemini Notebook…"):
+        eng = engine()
+        for k in keys:
+            try:
+                plans.append(eng.plan(k, names.get(k, k)))
+            except Exception as e:
+                st.error(f"{ui.full_path(paths, k, names.get(k, k))}: {friendly(e)}")
+    ss.plans[scope] = plans
+
+
+# ══════════════════ YOUR NOTEBOOKS ══════════════════
+
+def view_notebooks():
+    if not by_collection:
+        with st.container(key="card_empty"):
+            st.markdown('<p class="cb-tag">Your notebooks</p><h2>Nothing in Gemini Notebook yet</h2>'
+                        '<p class="cb-lede">Pick a Zotero collection and CiteBridge will build its '
+                        'notebook: one source per item, named by author and year, plus a '
+                        'bibliography.</p>', unsafe_allow_html=True)
+            if st.button("Add a collection", type="primary", key="empty_add"):
+                ss.goto = "Add a collection"
+                st.rerun()
+        return
+
+    last = max((r["last_synced"] or "" for r in overview), default="")
+    t1, t2 = st.columns([0.7, 0.3], vertical_alignment="bottom")
+    t1.markdown(f"<h1>Your notebooks</h1><p class='cb-muted'>{len(by_collection)} "
+                f"collection{'s' if len(by_collection) != 1 else ''} in Gemini Notebook · last sync "
+                f"{ui.ago(last)}</p>", unsafe_allow_html=True)
+    if t2.button("Check processing status", use_container_width=True):
+        try:
+            eng = engine()
+            n = eng.refresh_pending()
+            eng.refresh_counts()
+            st.toast(f"Updated {n} source(s)." if n else "Everything is up to date.")
+            st.rerun()
+        except Exception as e:
+            st.error(friendly(e))
+
+    failed_all = state.failed_sources()
+    orphans_all = state.orphans()
+    rd = reader()
+    for ck, rows in by_collection.items():
+        title = ui.full_path(paths, ck, names.get(ck) or rows[0]["display_name"])
+        nb_names = {r["notebook_name"] for r in rows}
+        failed = [f for f in failed_all if f.collection_key == ck]
+        orphans = [o for o in orphans_all if o.notebook_name in nb_names]
+        with st.container(key=f"card_{ck}"):
+            st.markdown(f"<h3 style='margin:0'>{ui.esc(title)}</h3>"
+                        f"<p class='cb-muted' style='margin:.1rem 0 .3rem'>Last synced "
+                        f"{ui.ago(max(r['last_synced'] or '' for r in rows))}</p>", unsafe_allow_html=True)
+            for r in rows:
+                a, b = st.columns([0.72, 0.28], vertical_alignment="center")
+                label = r["display_name"] if len(rows) > 1 else "Space used"
+                a.markdown(ui.meter(r["in_notebook"], r["orphans"], CAP, label, r["added_by_you"]) + ui.notebook_badges(r),
+                           unsafe_allow_html=True)
+                b.link_button("Open in Gemini Notebook ↗", r["url"], use_container_width=True)
+
+            actions = st.container(horizontal=True, gap="small")
+            c1 = c2 = c3 = actions
+            if c1.button("Sync changes", key=f"sync_{ck}", type="primary"):
+                plan_collections(ck, [ck])
+            if c2.button("Bring back new sources", key=f"back_{ck}",
+                         help="Sources you added in Gemini Notebook become Zotero items."):
+                if not cfg.is_zotero_writable():
+                    ss.notices[ck] = [("warning", "Add your Zotero API key and library ID in Settings "
+                                       "so CiteBridge can write into Zotero.")]
+                else:
+                    with st.spinner("Bringing sources back into Zotero…"):
+                        msgs = []
+                        for r in rows:
+                            try:
+                                rep = reverse.import_new_sources(r["notebook_name"], r["display_name"],
+                                                                 writer(), zot, state, rd)
+                                msgs.append(("success" if not rep.errors else "warning",
+                                             rep.summary() + (" — look in the Zotero collection “From "
+                                                              f"Gemini Notebook: {r['display_name']}”."
+                                                              if rep.imported else "")))
+                                msgs += [("error", e) for e in rep.errors]
+                            except Exception as e:
+                                msgs.append(("error", friendly(e)))
+                        ss.notices[ck] = msgs
+                        st.rerun()      # redraw the meter with the new count
+            if rd is not None and c3.button("Pull notes", key=f"notes_{ck}",
+                                            help="Experimental: copies your Gemini Notebook notes into Zotero."):
+                with st.spinner("Pulling notes…"):
+                    try:
+                        rep = reverse.pull_notes(ck, names.get(ck, ""), rd, zot, state)
+                        ss.notices[ck] = [("success" if not rep.errors else "warning", rep.summary())]
+                    except Exception as e:
+                        ss.notices[ck] = [("error", friendly(e))]
+
+            for kind, text in ss.notices.pop(ck, []):
+                getattr(st, kind)(text)
+            show_results(ck)
+            render_plans(ck)
+
+            if failed or orphans:
+                with st.expander(f"Needs your attention ({len(failed) + len(orphans)})"):
+                    for f in failed:
+                        st.markdown(f"**{md(f.display_name)}** — couldn't be added: "
+                                    f"{md(explain_failure(f.error_code, f.error_message or ''))}")
+                    if orphans:
+                        st.markdown("Outdated sources still in the notebook. Google's API can't delete "
+                                    "yet: delete them in Gemini Notebook, then tick them off here "
+                                    "(CiteBridge also notices on the next sync).")
+                    for o in orphans:
+                        x, y = st.columns([0.8, 0.2], vertical_alignment="center")
+                        x.markdown(f"**{md(o.display_name)}** — {md(o.reason)}")
+                        if y.button("Deleted it", key=f"o_{o.source_name}", use_container_width=True):
+                            state.resolve_orphan(o.source_name)
+                            st.rerun()
+
+
+# ══════════════════ ADD A COLLECTION ══════════════════
+
+def toggle_pick(key: str):
+    if st.session_state.get(f"pick_{key}"):
+        ss.picked.add(key)
+    else:
+        ss.picked.discard(key)
+
+
+def view_add():
+    st.markdown("<h1>Add a collection</h1>", unsafe_allow_html=True)
+    if zot_error:
+        st.error(zot_error)
+        if st.button("Try again"):
+            ss.zotero_refresh = ss.get("zotero_refresh", 0) + 1
+            st.rerun()
+        return
+    show_results("add")
+    synced = set(by_collection)
+    s1, s2, s3 = st.columns([0.56, 0.22, 0.22], vertical_alignment="center")
+    query = s1.text_input("Search", placeholder=f"Search {len(collections)} collections",
+                          label_visibility="collapsed")
+    hide_empty = s2.toggle("Hide empty", value=True)
+    only_new = s3.toggle("Not yet sent", value=False)
+
+    rows = sorted(collections, key=lambda c: ui.full_path(paths, c.key).lower())
+    q = query.strip().lower()
+    shown = [c for c in rows
+             if (not q or q in ui.full_path(paths, c.key).lower())
+             and (c.num_items or not hide_empty)
+             and (c.key not in synced or not only_new)]
+    with st.container(height=430 if len(shown) > 9 else "content", key="picker"):
+        if not shown:
+            st.markdown("<p class='cb-muted'>No collections match.</p>", unsafe_allow_html=True)
+        for c in shown:
+            parent, name = paths[c.key]
+            label = (f"{md(parent)} › " if parent else "") + f"**{md(name)}**  ·  {c.num_items} items"
+            if c.key in synced:
+                label += "  :blue-badge[In Gemini Notebook]"
+            st.checkbox(label, value=c.key in ss.picked, key=f"pick_{c.key}",
+                        on_change=toggle_pick, args=(c.key,))
+    picked = [k for k in ss.picked if k in paths]
+    a, b = st.columns([0.7, 0.3], vertical_alignment="center")
+    a.markdown(f"<p class='cb-muted'>{len(picked)} selected"
+               + (": " + ui.esc(", ".join(ui.full_path(paths, k) for k in picked[:3]))
+                  + ("…" if len(picked) > 3 else "") if picked else "") + "</p>", unsafe_allow_html=True)
+    if b.button("Preview", type="primary", disabled=not picked, use_container_width=True):
+        cfg.sync.enabled_collections = picked
+        save()
+        plan_collections("add", picked)
+    render_plans("add")
+
+
+# ══════════════════ SETTINGS ══════════════════
+
+def view_settings():
+    st.markdown("<h1>Settings</h1>", unsafe_allow_html=True)
+
+    st.markdown("<h2>Google account</h2>", unsafe_allow_html=True)
+    accounts = auth.signed_in_accounts()
+    a1, a2, a3 = st.columns([0.5, 0.25, 0.25], vertical_alignment="bottom")
+    choice = a1.selectbox("Signed-in account", accounts,
+                          index=accounts.index(account) if account in accounts else 0)
+    if choice != cfg.google.account:
+        cfg.google.account = choice
+        save()
+        st.rerun()
+    if a2.button("Add another account", use_container_width=True):
+        do_sign_in()
+    if a3.button("Sign out", use_container_width=True):
+        auth.sign_out(account)
+        cfg.google.account = ""
+        save()
+        st.rerun()
+    st.caption("Personal Google accounts only for now — Google's Notebook API doesn't support "
+               "work or school accounts yet.")
+
+    st.markdown("<h2>Zotero</h2>", unsafe_allow_html=True)
+    with st.form("zotero"):
+        use_local = st.checkbox(
             "Read from Zotero desktop when it's running", value=cfg.zotero.use_local_api,
             help="Zotero 7: Settings → Advanced → allow other applications on this computer to "
-                 "communicate with Zotero. No API key needed to send to Gemini Notebook.")
-        cfg.zotero.api_key = st.text_input("API key (needed to bring things back into Zotero)",
-                                           cfg.zotero.api_key, type="password")
-        cfg.zotero.library_id = st.text_input("Library ID (your numeric user ID)", cfg.zotero.library_id)
-        cfg.zotero.library_type = st.selectbox("Library type", ["user", "group"],
-                                               index=0 if cfg.zotero.library_type == "user" else 1)
-        cfg.zotero.local_storage_path = st.text_input(
-            "Zotero storage folder (optional fallback)",
-            cfg.zotero.local_storage_path or detect_storage_path())
-        if st.button("Save & test Zotero"):
+                 "communicate with Zotero.")
+        z1, z2 = st.columns(2)
+        api_key = z1.text_input("API key — needed to bring things back into Zotero",
+                                cfg.zotero.api_key, type="password")
+        lib_id = z2.text_input("Library ID (your numeric user ID)", cfg.zotero.library_id)
+        z3, z4 = st.columns(2)
+        lib_type = z3.selectbox("Library type", ["user", "group"],
+                                index=0 if cfg.zotero.library_type == "user" else 1)
+        storage = z4.text_input("Zotero storage folder (optional fallback)",
+                                cfg.zotero.local_storage_path or detect_storage_path())
+        if st.form_submit_button("Save and test", type="primary"):
+            cfg.zotero.use_local_api, cfg.zotero.api_key, cfg.zotero.library_id = use_local, api_key, lib_id
+            cfg.zotero.library_type, cfg.zotero.local_storage_path = lib_type, storage
             save()
+            ss.zotero_refresh = ss.get("zotero_refresh", 0) + 1
             ok, msg = ZoteroLibrary(cfg.zotero).test_connection()
             (st.success if ok else st.error)(msg)
 
-    with st.expander("Sync settings"):
+    st.markdown("<h2>What gets sent</h2>", unsafe_allow_html=True)
+    with st.form("sync"):
         tiers = list(TIER_LIMITS)
-        cfg.sync.plan_tier = st.selectbox(
-            "Your Gemini Notebook plan", tiers, index=tiers.index(cfg.sync.plan_tier),
-            format_func=lambda t: f"{t.title()} — up to {TIER_LIMITS[t][1]} sources per notebook",
-            help="Big collections are split across several notebooks to fit this limit.")
-        cfg.sync.include_bibliography = st.checkbox(
-            "Add a Bibliography source to each notebook", cfg.sync.include_bibliography,
-            help="Lists every item with author-year, DOI and Zotero key, so Gemini cites accurately.")
-        cfg.sync.include_annotations = st.checkbox(
-            "Add my highlights & notes", cfg.sync.include_annotations)
-        cfg.sync.cite_items_without_pdf = st.checkbox(
-            "Include items without a PDF (web page or citation card)", cfg.sync.cite_items_without_pdf)
-        if st.button("Save settings"):
+        tier = st.selectbox("Your Gemini Notebook plan", tiers, index=tiers.index(cfg.sync.plan_tier),
+                            format_func=lambda t: f"{t.title()} — up to {TIER_LIMITS[t][1]} sources per notebook",
+                            help="Big collections are split across notebooks to fit this limit.")
+        bib = st.checkbox("Add a bibliography source to each notebook", cfg.sync.include_bibliography,
+                          help="Lists every item with author, year, DOI and Zotero key, so Gemini cites accurately.")
+        ann = st.checkbox("Add my highlights & notes", cfg.sync.include_annotations)
+        cite = st.checkbox("Include items without a PDF, as a web page or citation card",
+                           cfg.sync.cite_items_without_pdf)
+        if st.form_submit_button("Save", type="primary"):
+            cfg.sync.plan_tier, cfg.sync.include_bibliography = tier, bib
+            cfg.sync.include_annotations, cfg.sync.cite_items_without_pdf = ann, cite
             save()
-            st.success("Saved")
+            st.success("Saved.")
 
-    with st.expander("🧪 Experimental: read notes & text back"):
-        st.caption("Gemini Notebook's official API can't read notes or source text yet. This "
-                   "optional add-on uses an unofficial library and its own browser login, which "
-                   "expires every few weeks.")
-        cfg.experimental.enabled = st.checkbox("Enable", cfg.experimental.enabled)
-        if cfg.experimental.enabled:
-            ok, msg = ExperimentalReader.available(cfg.experimental.storage_path)
-            (st.success if ok else st.warning)(msg)
-            if ok and st.button("Check experimental login"):
-                good, m = ExperimentalReader(cfg.experimental.storage_path).check()
-                (st.success if good else st.error)(m)
-        if st.button("Save", key="save_exp"):
-            save()
+    st.markdown("<h2>Experimental: notes and full text</h2>", unsafe_allow_html=True)
+    st.markdown("<p class='cb-muted' style='max-width:70ch'>Google's Notebook API can't read notes "
+                "or source text yet. This optional add-on uses an unofficial library with its own "
+                "browser login, which expires every few weeks. It only ever reads.</p>",
+                unsafe_allow_html=True)
+    enabled = st.toggle("Use the experimental add-on", cfg.experimental.enabled)
+    if enabled != cfg.experimental.enabled:
+        cfg.experimental.enabled = enabled
+        save()
+        st.rerun()
+    if cfg.experimental.enabled:
+        ok, msg = ExperimentalReader.available(cfg.experimental.storage_path)
+        (st.success if ok else st.warning)(msg)
+        if ok and st.button("Check the experimental login"):
+            good, m = ExperimentalReader(cfg.experimental.storage_path).check()
+            (st.success if good else st.error)(m)
+
+    st.markdown("<h2>Download original files</h2>", unsafe_allow_html=True)
+    st.markdown("<p class='cb-muted'>Saves the web pages and files behind a notebook's web sources "
+                "to a folder on this computer.</p>", unsafe_allow_html=True)
+    if st.button("Load my notebooks"):
+        try:
+            ss.notebook_list = writer().list_notebooks()
+        except Exception as e:
+            st.error(friendly(e))
+    nbs = ss.get("notebook_list") or []
+    if nbs:
+        d1, d2 = st.columns(2)
+        nb = d1.selectbox("Notebook", nbs, format_func=lambda n: n.display_name)
+        out = d2.text_input("Save to", str(Path.home() / "CiteBridge Downloads"))
+        if st.button("Download original files", type="primary"):
+            with st.spinner("Downloading…"):
+                rep = reverse.download_originals(nb.name, nb.display_name, writer(), out)
+            st.success(f"{rep.imported} saved, {rep.skipped} skipped (uploaded files or YouTube).")
+            for e in rep.errors:
+                st.error(e)
 
 
-# ══════════════════ MAIN ══════════════════
+# ══════════════════ HISTORY ══════════════════
 
-st.markdown('<p class="cb-title">Cite<span>Bridge</span></p>', unsafe_allow_html=True)
-st.markdown('<p class="cb-sub">Zotero ↔ Gemini Notebook (formerly NotebookLM)</p>', unsafe_allow_html=True)
+def view_history():
+    st.markdown("<h1>History</h1>", unsafe_allow_html=True)
+    logs = state.recent_logs(40)
+    if not logs:
+        st.markdown("<p class='cb-muted'>Nothing yet. Every send and import will be listed here.</p>",
+                    unsafe_allow_html=True)
+    st.markdown("".join(ui.log_row(*row) for row in logs), unsafe_allow_html=True)
 
-stats = state.stats() if account else {}
-m = st.columns(5)
-m[0].metric("Google", account.split("@")[0] if account else "Not signed in")
-m[1].metric("Notebooks", stats.get("notebooks", 0))
-m[2].metric("Sources", stats.get("sources", 0))
-m[3].metric("Processing / failed", f"{stats.get('processing', 0)} / {stats.get('failed', 0)}")
-m[4].metric("To clean up", stats.get("orphans", 0))
 
-if not account:
-    st.info("👈 Sign in with Google to get started.")
-    st.stop()
-if not cfg.is_zotero_readable():
-    st.info("👈 Connect Zotero: open Zotero desktop, or add your API key.")
-    st.stop()
+# ══════════════════ ROUTE ══════════════════
 
 if not ss.get("adopted"):
     try:
@@ -185,186 +552,7 @@ if not ss.get("adopted"):
         logging.warning(f"Legacy adoption skipped: {e}")
     ss.adopted = True
 
-tab_send, tab_proc, tab_clean, tab_back, tab_dl, tab_hist = st.tabs([
-    "📤 Send to Gemini Notebook", "⏳ Processing", "🧹 Cleanup",
-    "📥 Bring back to Zotero", "💾 Download originals", "📋 History"])
+{"Your notebooks": view_notebooks, "Add a collection": view_add,
+ "Settings": view_settings, "History": view_history}[view]()
 
-# ── Send ──
-with tab_send:
-    try:
-        collections = sorted(zot.collections(), key=lambda c: c.name.lower())
-    except Exception as e:
-        st.error(friendly(e))
-        collections = []
-    for r in ss.pop("last_send", None) or []:
-        with st.container(border=True):
-            (st.success if r["ok"] else st.warning)(
-                r["summary"] or f"{r['name']}: not sent")
-            for f in r["problems"]:
-                st.error(f)
-            for url in r["links"]:
-                st.link_button("Open in Gemini Notebook ↗", url)
-    if collections:
-        st.caption(f"Reading from {zot.read_mode_label}.")
-        chosen = set(cfg.sync.enabled_collections)
-        picked = []
-        cols = st.columns(2)
-        for i, c in enumerate(collections):
-            if cols[i % 2].checkbox(f"**{c.name}** ({c.num_items} items)", c.key in chosen, key=f"c_{c.key}"):
-                picked.append(c)
-
-        if st.button("Preview what will be sent", disabled=not picked):
-            cfg.sync.enabled_collections = [c.key for c in picked]
-            save()
-            ss.plans = []
-            ss.plans_account = account
-            with st.status("Planning…", expanded=True) as status:
-                eng = engine(lambda msg: status.write(msg))
-                for c in picked:
-                    try:
-                        ss.plans.append(eng.plan(c.key, c.name))
-                    except Exception as e:
-                        st.error(f"{c.name}: {friendly(e)}")
-                status.update(label="Plan ready", state="complete")
-
-        if ss.get("plans_account") != account:   # plans belong to the account that made them
-            ss.plans = []
-        plans = ss.get("plans") or []
-        for p in plans:
-            with st.container(border=True):
-                st.markdown(f"**{p.collection_name}** — {p.summary()}")
-                if p.notebooks:
-                    st.caption("Notebooks: " + ", ".join(
-                        t.display_name + (" (new)" if t.existing is None else "")
-                        + (" (renamed)" if t.rename else "") for t in p.notebooks))
-                for w in p.warnings:
-                    st.warning(w)
-                if p.actions or p.skips:
-                    with st.expander("Details"):
-                        for a in p.actions:
-                            st.write(f"`{a.source_kind}` {a.display_name} — *{a.reason}*")
-                        for s in p.skips:
-                            st.write(f"⏭️ {s.title} — {s.reason}")
-        if plans and any(not p.is_noop for p in plans):
-            if st.button("📤 Send to Gemini Notebook", type="primary"):
-                ss.plans = []   # consume first: an interrupted run must not be re-sent stale
-                results = []
-                with st.status("Sending…", expanded=True) as status:
-                    eng = engine(lambda msg: status.write(msg))
-                    for p in plans:
-                        try:
-                            rep = eng.execute(p)
-                            results.append({"name": p.collection_name, "ok": rep.ok,
-                                            "summary": rep.summary(),
-                                            "problems": list(rep.failed + rep.errors),
-                                            "links": list(rep.notebooks)})
-                        except Exception as e:
-                            results.append({"name": p.collection_name, "ok": False, "summary": "",
-                                            "problems": [friendly(e)], "links": []})
-                    try:
-                        eng.refresh_pending()   # e.g. citation cards added as URL fallbacks
-                    except Exception as e:
-                        logging.warning(f"Status refresh after send failed: {e}")
-                    status.update(label="Done", state="complete")
-                ss.last_send = results
-                st.rerun()      # redraw the counters at the top with the new numbers
-        elif plans:
-            st.success("Everything selected is already up to date.")
-    else:
-        st.info("No Zotero collections found.")
-
-# ── Processing ──
-with tab_proc:
-    if st.button("Check status now"):
-        try:
-            n = engine().refresh_pending()
-            st.success(f"Updated {n} source(s).")
-        except Exception as e:
-            st.error(friendly(e))
-    from citebridge.notebook.base import explain_failure
-    pending, failed = state.pending_sources(), state.failed_sources()
-    st.markdown(f"**Still processing:** {len(pending)}")
-    for r in pending:
-        st.write(f"⏳ {r.display_name}")
-    st.markdown(f"**Failed:** {len(failed)}")
-    for r in failed:
-        st.write(f"❌ {r.display_name} — {explain_failure(r.error_code, r.error_message or '')}")
-
-# ── Cleanup ──
-with tab_clean:
-    st.caption("Gemini Notebook's API can't delete sources yet. These outdated sources still take "
-               "up space in your notebooks — delete them in Gemini Notebook, then mark them done "
-               "(CiteBridge also notices automatically on your next sync).")
-    orphans = state.orphans()
-    if not orphans:
-        st.success("Nothing to clean up.")
-    for o in orphans:
-        c1, c2 = st.columns([5, 1])
-        c1.markdown(f"**{o.display_name}** — {o.reason} · [open notebook ↗]({o.notebook_url})")
-        if c2.button("Done", key=f"o_{o.source_name}"):
-            state.resolve_orphan(o.source_name)
-            st.rerun()
-
-# ── Bring back ──
-with tab_back:
-    synced = state.all_notebooks()
-    if not synced:
-        st.info("Send a collection first.")
-    elif not cfg.is_zotero_writable():
-        st.warning("Add your Zotero API key and library ID (sidebar → Zotero) to write into Zotero.")
-    else:
-        names = {c.key: c.name for c in collections}
-        rd = reader()
-        for nb in synced:
-            label = f"{names.get(nb.collection_key, nb.collection_key)} → {nb.display_name}"
-            with st.container(border=True):
-                st.markdown(f"**{label}**")
-                c1, c2 = st.columns(2)
-                if c1.button("Import sources I added in Gemini Notebook", key=f"i_{nb.notebook_name}"):
-                    with st.spinner("Importing…"):
-                        try:
-                            rep = reverse.import_new_sources(nb.notebook_name, nb.display_name,
-                                                             writer(), zot, state, rd)
-                            st.success(rep.summary())
-                        except Exception as e:
-                            st.error(friendly(e))
-                if rd is None:
-                    c2.caption("Pulling notes needs the 🧪 experimental add-on.")
-                elif c2.button("🧪 Pull notes into Zotero", key=f"n_{nb.notebook_name}"):
-                    with st.spinner("Pulling notes…"):
-                        try:
-                            rep = reverse.pull_notes(nb.collection_key, names.get(nb.collection_key, ""),
-                                                     rd, zot, state)
-                            st.success(rep.summary())
-                        except Exception as e:
-                            st.error(friendly(e))
-
-# ── Download ──
-with tab_dl:
-    st.caption("Saves the original web pages/files behind a notebook's web sources.")
-    if st.button("Load my notebooks"):
-        try:
-            ss.notebook_list = writer().list_notebooks()
-        except Exception as e:
-            st.error(friendly(e))
-    nbs = ss.get("notebook_list") or []
-    if nbs:
-        nb = st.selectbox("Notebook", nbs, format_func=lambda n: n.display_name)
-        out = st.text_input("Save to", str(Path.home() / "CiteBridge Downloads"))
-        if st.button("Download original files"):
-            with st.spinner("Downloading…"):
-                rep = reverse.download_originals(nb.name, nb.display_name, writer(), out)
-            st.success(f"{rep.imported} saved, {rep.skipped} skipped (uploaded files or YouTube).")
-            for e in rep.errors:
-                st.error(e)
-
-# ── History ──
-with tab_hist:
-    for ts, action, status, details in state.recent_logs(30):
-        icon = {"success": "✅", "partial": "⚠️"}.get(status, "❌")
-        st.markdown(f"{icon} **{action}** · {ts}  \n{details or ''}")
-
-st.divider()
-st.caption(f"CiteBridge {__version__} · Built by Rob Voss, Ph.D. · "
-           "[Voss AI Consulting](https://www.vossaiconsulting.com) · "
-           "Independent tool, not affiliated with Zotero or Google.")
+st.markdown(ui.footer(__version__), unsafe_allow_html=True)

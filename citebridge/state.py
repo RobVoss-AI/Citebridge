@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS notebooks (
     display_name TEXT,
     created_at TEXT,
     last_synced TEXT,
+    live_count INTEGER,          -- sources actually in the notebook at the last check
     UNIQUE(account, collection_key, part)
 );
 
@@ -195,6 +196,9 @@ class SyncState:
             if "schema_meta" in tables:
                 row = c.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
                 version = int(row[0]) if row else None
+            if "notebooks" in tables:   # added after v2 shipped; no version bump needed
+                if "live_count" not in {r[1] for r in c.execute("PRAGMA table_info(notebooks)")}:
+                    c.execute("ALTER TABLE notebooks ADD COLUMN live_count INTEGER")
             if version == SCHEMA_VERSION:
                 return
 
@@ -261,6 +265,11 @@ class SyncState:
                            display_name=excluded.display_name,
                            last_synced=excluded.last_synced""",
                       (self.account, collection_key, part, notebook_name, display_name, now, now))
+
+    def set_live_count(self, notebook_name: str, count: int) -> None:
+        with self._conn() as c:
+            c.execute("UPDATE notebooks SET live_count=? WHERE account=? AND notebook_name=?",
+                      (count, self.account, notebook_name))
 
     def touch_notebook(self, notebook_name: str) -> None:
         with self._conn() as c:
@@ -410,6 +419,40 @@ class SyncState:
             return c.execute("""SELECT timestamp, action, status, details FROM sync_log
                                 WHERE account=? OR account IS NULL OR account=''
                                 ORDER BY id DESC LIMIT ?""", (self.account, limit)).fetchall()
+
+    def notebook_overview(self) -> List[dict]:
+        """One row per notebook for the home screen: counts by state, cleanup, last sync.
+
+        ``in_notebook`` is what actually occupies the notebook's source slots: current
+        sources, outdated ones the user hasn't deleted yet (the API can't delete), and
+        sources the user added in Gemini Notebook (known from the last live count)."""
+        with self._conn() as c:
+            rows = c.execute("""
+                SELECT n.collection_key, n.part, n.notebook_name, n.display_name, n.last_synced,
+                  (SELECT COUNT(*) FROM sources s WHERE s.account=n.account
+                     AND s.notebook_name=n.notebook_name AND s.superseded=0 AND s.state='ACTIVE'),
+                  (SELECT COUNT(*) FROM sources s WHERE s.account=n.account
+                     AND s.notebook_name=n.notebook_name AND s.superseded=0
+                     AND s.state IN ('PROCESSING','UNKNOWN')),
+                  (SELECT COUNT(*) FROM sources s WHERE s.account=n.account
+                     AND s.notebook_name=n.notebook_name AND s.superseded=0 AND s.state='FAILED'),
+                  (SELECT COUNT(*) FROM sources s WHERE s.account=n.account
+                     AND s.notebook_name=n.notebook_name AND s.superseded=0),
+                  (SELECT COUNT(*) FROM orphans o WHERE o.account=n.account
+                     AND o.notebook_name=n.notebook_name AND o.resolved=0),
+                  n.live_count
+                FROM notebooks n WHERE n.account=? ORDER BY n.last_synced DESC, n.part""",
+                (self.account,)).fetchall()
+        out = []
+        for ck, part, name, disp, last, ready, proc, failed, current, orphans, live in rows:
+            ours = current + orphans
+            total = max(ours, live or 0)   # live includes sources the user added themselves
+            out.append({"collection_key": ck, "part": part, "notebook_name": name,
+                        "display_name": disp, "last_synced": last, "ready": ready,
+                        "processing": proc, "failed": failed, "orphans": orphans,
+                        "in_notebook": total, "added_by_you": total - ours,
+                        "url": f"https://notebook.google.com/notebook/{name.rsplit('/', 1)[-1]}"})
+        return out
 
     def stats(self) -> dict:
         with self._conn() as c:
