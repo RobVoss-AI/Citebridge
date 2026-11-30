@@ -52,7 +52,7 @@ official **Gemini Notebook API**. CiteBridge v2 is rebuilt on it:
   reading back uses the **optional experimental add-on** built on the unofficial `notebooklm-py`, whose
   cookie login expires every few weeks. It's off by default and isolated so it can be swapped for the
   official API the day it ships.
-- **No deletes yet.** Replaced or removed sources are listed in the **Cleanup** tab for you to delete in
+- **No deletes yet.** Replaced or removed sources are listed under **Needs your attention** on the notebook's card for you to delete in
   Gemini Notebook; CiteBridge notices when you have.
 - **Limits:** 20 uploads/min per user; 200 MB per file; 50–600 sources per notebook depending on your plan.
 
