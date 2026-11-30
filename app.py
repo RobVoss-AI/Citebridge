@@ -196,6 +196,14 @@ with tab_send:
     except Exception as e:
         st.error(friendly(e))
         collections = []
+    for r in ss.pop("last_send", None) or []:
+        with st.container(border=True):
+            (st.success if r["ok"] else st.warning)(
+                r["summary"] or f"{r['name']}: not sent")
+            for f in r["problems"]:
+                st.error(f)
+            for url in r["links"]:
+                st.link_button("Open in Gemini Notebook ↗", url)
     if collections:
         st.caption(f"Reading from {zot.read_mode_label}.")
         chosen = set(cfg.sync.enabled_collections)
@@ -240,19 +248,26 @@ with tab_send:
         if plans and any(not p.is_noop for p in plans):
             if st.button("📤 Send to Gemini Notebook", type="primary"):
                 ss.plans = []   # consume first: an interrupted run must not be re-sent stale
+                results = []
                 with st.status("Sending…", expanded=True) as status:
                     eng = engine(lambda msg: status.write(msg))
                     for p in plans:
                         try:
                             rep = eng.execute(p)
-                            (st.success if rep.ok else st.warning)(rep.summary())
-                            for f in rep.failed + rep.errors:
-                                st.error(f)
-                            for url in rep.notebooks:
-                                st.markdown(f"[Open in Gemini Notebook ↗]({url})")
+                            results.append({"name": p.collection_name, "ok": rep.ok,
+                                            "summary": rep.summary(),
+                                            "problems": list(rep.failed + rep.errors),
+                                            "links": list(rep.notebooks)})
                         except Exception as e:
-                            st.error(f"{p.collection_name}: {friendly(e)}")
+                            results.append({"name": p.collection_name, "ok": False, "summary": "",
+                                            "problems": [friendly(e)], "links": []})
+                    try:
+                        eng.refresh_pending()   # e.g. citation cards added as URL fallbacks
+                    except Exception as e:
+                        logging.warning(f"Status refresh after send failed: {e}")
                     status.update(label="Done", state="complete")
+                ss.last_send = results
+                st.rerun()      # redraw the counters at the top with the new numbers
         elif plans:
             st.success("Everything selected is already up to date.")
     else:
