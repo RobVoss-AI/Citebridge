@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS notebooks (
     created_at TEXT,
     last_synced TEXT,
     live_count INTEGER,          -- sources actually in the notebook at the last check
+    keep_name INTEGER NOT NULL DEFAULT 0,   -- linked by the user: never rename it
     UNIQUE(account, collection_key, part)
 );
 
@@ -117,6 +118,7 @@ class NotebookRecord:
     part: int
     notebook_name: str
     display_name: str
+    keep_name: bool = False      # a notebook the user linked: its name is theirs
 
     @property
     def notebook_id(self) -> str:
@@ -197,8 +199,11 @@ class SyncState:
                 row = c.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
                 version = int(row[0]) if row else None
             if "notebooks" in tables:   # added after v2 shipped; no version bump needed
-                if "live_count" not in {r[1] for r in c.execute("PRAGMA table_info(notebooks)")}:
+                cols = {r[1] for r in c.execute("PRAGMA table_info(notebooks)")}
+                if "live_count" not in cols:
                     c.execute("ALTER TABLE notebooks ADD COLUMN live_count INTEGER")
+                if "keep_name" not in cols:
+                    c.execute("ALTER TABLE notebooks ADD COLUMN keep_name INTEGER NOT NULL DEFAULT 0")
             if version == SCHEMA_VERSION:
                 return
 
@@ -241,17 +246,32 @@ class SyncState:
 
     def notebooks_for(self, collection_key: str) -> List[NotebookRecord]:
         with self._conn() as c:
-            rows = c.execute("""SELECT collection_key, part, notebook_name, display_name
+            rows = c.execute("""SELECT collection_key, part, notebook_name, display_name, keep_name
                                 FROM notebooks WHERE account=? AND collection_key=?
                                 ORDER BY part""", (self.account, collection_key)).fetchall()
-        return [NotebookRecord(*r) for r in rows]
+        return [NotebookRecord(*r[:4], keep_name=bool(r[4])) for r in rows]
 
     def all_notebooks(self) -> List[NotebookRecord]:
         with self._conn() as c:
-            rows = c.execute("""SELECT collection_key, part, notebook_name, display_name
+            rows = c.execute("""SELECT collection_key, part, notebook_name, display_name, keep_name
                                 FROM notebooks WHERE account=? ORDER BY collection_key, part""",
                              (self.account,)).fetchall()
-        return [NotebookRecord(*r) for r in rows]
+        return [NotebookRecord(*r[:4], keep_name=bool(r[4])) for r in rows]
+
+    def link_notebook(self, collection_key: str, notebook_name: str, display_name: str) -> None:
+        """Make an existing notebook the (first) notebook of a collection. It keeps its name."""
+        with self._conn() as c:
+            if c.execute("SELECT 1 FROM notebooks WHERE account=? AND collection_key=?",
+                         (self.account, collection_key)).fetchone():
+                raise ValueError("That collection already has a notebook.")
+            if c.execute("SELECT 1 FROM notebooks WHERE account=? AND notebook_name=?",
+                         (self.account, notebook_name)).fetchone():
+                raise ValueError("That notebook is already linked to a collection.")
+            now = _now()
+            c.execute("""INSERT INTO notebooks (account, collection_key, part, notebook_name,
+                           display_name, created_at, last_synced, keep_name)
+                         VALUES (?, ?, 1, ?, ?, ?, ?, 1)""",
+                      (self.account, collection_key, notebook_name, display_name, now, now))
 
     def upsert_notebook(self, collection_key: str, part: int, notebook_name: str,
                         display_name: str) -> None:

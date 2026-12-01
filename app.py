@@ -283,6 +283,7 @@ def view_notebooks():
             if st.button("Add a collection", type="primary", key="empty_add"):
                 ss.goto = "Add a collection"
                 st.rerun()
+        link_panel()
         return
 
     last = max((r["last_synced"] or "" for r in overview), default="")
@@ -373,6 +374,63 @@ def view_notebooks():
                         if y.button("Deleted it", key=f"o_{o.source_name}", use_container_width=True):
                             state.resolve_orphan(o.source_name)
                             st.rerun()
+
+    link_panel()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_notebooks(_account: str, _refresh: int):
+    return [(nb.name, nb.display_name) for nb in writer().list_notebooks()]
+
+
+def link_panel():
+    """Link a notebook made in Gemini Notebook to a Zotero collection, so its notes and
+    sources can come back into Zotero and later syncs add to it instead of a new notebook."""
+    for kind, text in ss.notices.pop("_link", []):
+        getattr(st, kind)(text)
+    with st.expander("Link a notebook you already have"):
+        st.markdown("<p class='cb-muted'>Made a notebook in Gemini Notebook yourself? Link it to a "
+                    "Zotero collection and its card appears here, with <b>Pull notes</b> and "
+                    "<b>Bring back new sources</b>. The notebook keeps its name. Sources already in "
+                    "it that match an item in the collection are recognised, so <b>Sync changes</b> "
+                    "only adds what's missing.</p>", unsafe_allow_html=True)
+        if zot_error:
+            st.error(zot_error)
+            return
+        try:
+            nbs = load_notebooks(account, ss.get("nb_refresh", 0))
+        except Exception as e:
+            st.error(friendly(e))
+            return
+        linked = {n.notebook_name for n in state.all_notebooks()}
+        free_nbs = [(n, d) for n, d in nbs if n not in linked]
+        free_cols = sorted((c for c in collections if c.key not in by_collection),
+                           key=lambda c: ui.full_path(paths, c.key, c.name).lower())
+        if not free_nbs:
+            st.info("Every notebook in your Gemini Notebook account is already linked.")
+            return
+        a, b = st.columns(2)
+        label = {n: d or f"Untitled notebook ({n.rsplit('/', 1)[-1][:8]})" for n, d in free_nbs}
+        nb_pick = a.selectbox("Notebook in Gemini Notebook", [n for n, _ in free_nbs],
+                              format_func=label.get, index=None, placeholder="Choose a notebook")
+        col_pick = b.selectbox("Zotero collection", [c.key for c in free_cols],
+                               format_func=lambda k: ui.full_path(paths, k, names.get(k, k)),
+                               index=None, placeholder="Choose a collection")
+        row = st.container(horizontal=True, gap="small")
+        if row.button("Link", type="primary", disabled=not (nb_pick and col_pick), key="link_go"):
+            with st.spinner("Linking and matching sources…"):
+                try:
+                    shown, matched = engine().link_existing(col_pick, nb_pick)
+                    where = ui.full_path(paths, col_pick, names.get(col_pick, ""))
+                    ss.notices["_link"] = [("success", f"Linked “{shown}” to {where}. "
+                                            f"{matched} source(s) in it matched items in the "
+                                            "collection.")]
+                except Exception as e:
+                    ss.notices["_link"] = [("error", friendly(e))]
+            st.rerun()
+        if row.button("Refresh list", type="tertiary", key="link_refresh"):
+            ss.nb_refresh = ss.get("nb_refresh", 0) + 1
+            st.rerun()
 
 
 # ══════════════════ ADD A COLLECTION ══════════════════

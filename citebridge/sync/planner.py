@@ -303,6 +303,9 @@ def plan_collection(
     # Names: "Collection" or "Collection (k/n)".
     n_parts = len(parts) or 1
     for p, t in parts.items():
+        if t.existing is not None and t.existing.keep_name:
+            t.display_name = t.existing.display_name    # a notebook the user linked keeps its name
+            continue
         want_name = render.notebook_display_name(collection_name, p, n_parts)
         if t.existing is not None and t.existing.display_name != want_name:
             t.rename = True

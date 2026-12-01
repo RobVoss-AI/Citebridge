@@ -313,30 +313,71 @@ class SyncEngine:
             if nb is None:
                 continue
             self.state.upsert_notebook(lc.collection_key, 1, nb.name, nb.display_name)
-            # v1 named sources after the Zotero title; register what we can match so
-            # those items aren't uploaded twice.
             try:
-                from collections import Counter
-                zitems = self.zot.collection_items(lc.collection_key)
-                srcs = self.writer.list_sources(nb.name)
-                norm = lambda t: (t or "").strip().lower()  # noqa: E731
-                item_titles = Counter(norm(i.title) for i in zitems)
-                src_titles = Counter(norm(s.display_name) for s in srcs)
-                # Only map titles that are unique on BOTH sides; ambiguous ones stay
-                # unmapped (worst case: one re-upload, never a wrong attribution).
-                items = {norm(i.title): i for i in zitems if item_titles[norm(i.title)] == 1}
-                for src in srcs:
-                    if src_titles[norm(src.display_name)] != 1:
-                        continue
-                    item = items.get(norm(src.display_name))
-                    if item:
-                        self.state.record_source(
-                            collection_key=lc.collection_key, notebook_name=nb.name,
-                            source_name=src.name, kind=PDF, display_name=src.display_name,
-                            zotero_key=item.key, content_hash="legacy",
-                            zotero_version=item.version, state=src.state.value)
+                self.match_existing_sources(lc.collection_key, nb.name)
             except Exception as e:
                 logger.warning(f"Couldn't map legacy sources for {lc.collection_name}: {e}")
             self.state.forget_legacy_collection(lc.collection_key)
             adopted.append(lc.collection_name)
         return adopted
+
+    # ── linking a notebook the user already has ──
+
+    def link_existing(self, collection_key: str, notebook_name: str) -> tuple:
+        """Make an existing Gemini Notebook notebook the notebook of a Zotero collection.
+
+        The notebook keeps its name. Sources already in it that match a collection item
+        are registered, so a later sync doesn't upload them again and "Bring back new
+        sources" doesn't import them as new items. Returns (display name, sources matched)."""
+        nb = self.writer.get_notebook(notebook_name)
+        self.state.link_notebook(collection_key, nb.name, nb.display_name)
+        matched = 0
+        try:
+            matched = self.match_existing_sources(collection_key, nb.name)
+            self.state.set_live_count(nb.name, len(self.writer.list_sources(nb.name)))
+        except Exception as e:
+            logger.warning(f"Couldn't match the sources in {nb.display_name}: {e}")
+        self.state.log("link", "success",
+                       f"Linked “{nb.display_name}”: {matched} source(s) matched to Zotero items")
+        return nb.display_name, matched
+
+    def match_existing_sources(self, collection_key: str, notebook_name: str) -> int:
+        """Register sources already in a notebook that match a collection item by title
+        (the Zotero title, or CiteBridge's "Author (Year) Title" name). Titles that are
+        ambiguous on either side stay unmatched: the worst case is one re-upload, never a
+        wrong attribution."""
+        from collections import Counter
+
+        import re
+
+        def norm(t: str) -> str:
+            # Case, punctuation and a ".pdf" ending don't matter: "Jones (2021) — Rail"
+            # and "jones 2021 rail.pdf" are the same name.
+            t = (t or "").strip().lower()
+            t = t[:-4] if t.endswith(".pdf") else t
+            return " ".join(re.findall(r"\w+", t))
+
+        from ..zotero import render
+        known = {r.source_name for r in self.state.sources_in_notebook(notebook_name)}
+        zitems = self.zot.collection_items(collection_key)
+        names_for = {i.key: {n for n in (norm(i.title), norm(render.display_name(i))) if n}
+                     for i in zitems}
+        name_count = Counter(n for names in names_for.values() for n in names)
+        by_name = {n: i for i in zitems for n in names_for[i.key] if name_count[n] == 1}
+        srcs = [s for s in self.writer.list_sources(notebook_name) if s.name not in known]
+        src_count = Counter(norm(s.display_name) for s in srcs)
+        taken = {r.zotero_key for r in self.state.sources_for_collection(collection_key)}
+        matched = 0
+        for src in srcs:
+            n = norm(src.display_name)
+            item = by_name.get(n) if src_count[n] == 1 else None
+            if item is None or item.key in taken:
+                continue
+            taken.add(item.key)
+            self.state.record_source(
+                collection_key=collection_key, notebook_name=notebook_name,
+                source_name=src.name, kind=URL if src.original_url else PDF,
+                display_name=src.display_name, zotero_key=item.key, content_hash="legacy",
+                zotero_version=item.version, state=src.state.value)
+            matched += 1
+        return matched
